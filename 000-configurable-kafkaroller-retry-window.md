@@ -1,4 +1,4 @@
-# Make the KafkaRoller backoff configurable
+# Make the number of KafkaRoller attempts configurable
 
 ## Current situation
 
@@ -21,63 +21,57 @@ That includes a broker that cannot be restarted without reducing availability, a
 Consider a partition with replicas on brokers 0, 1 and 2 and `min.insync.replicas=2`.
 If broker 0 is Ready but still catching up, restarting broker 1 would leave only broker 2 in sync and stall writes with `acks=all`.
 `KafkaRoller` correctly refuses to restart broker 1, but gives up once its 127.75 seconds of scheduled waits are used.
-In the reported cluster, pod initialization alone could take five minutes before replica catch-up even started. [Issue #13058](https://github.com/strimzi/strimzi-kafka-operator/issues/13058)
-Broker 2 exhausted its waits 9 minutes and 19 seconds after its first deferral, because elapsed time also includes readiness waits and rolling other pods. [Incident log](https://github.com/strimzi/strimzi-kafka-operator/discussions/12650#discussioncomment-16608056)
-A later reconciliation can continue the roll, but a cluster that always recovers more slowly than the fixed schedule fails reconciliations until it does.
+
+A pod's attempts are counted across the whole roll, so a pod waiting for its turn uses them up while every broker ahead of it restarts and catches up.
+In the reported cluster with nine brokers, brokers were rolled at 22:45:01, 22:48:33, 22:53:11 and 22:57:39, about four minutes apart, mostly spent waiting for each restarted pod to become ready. [Incident log](https://github.com/strimzi/strimzi-kafka-operator/discussions/12650#discussioncomment-16608056)
+The waiting brokers ran out of attempts between 22:57:38 and 23:01:00, the first of them 9 minutes and 19 seconds after its first deferral, and the reconciliation failed.
+Rolling the last of the nine brokers in one reconciliation would need about 32 minutes, for eight restarts of about four minutes each.
+
+That cluster ran Strimzi 0.40.0, where each failed reconciliation also rolled brokers that had already been rolled for the clients CA key replacement, which [strimzi-kafka-operator#10814](https://github.com/strimzi/strimzi-kafka-operator/pull/10814) fixed in 0.45.0.
+With that fix, the next reconciliation continues with the remaining brokers.
+However, each reconciliation that runs out of attempts still fails and reports an error although nothing is wrong, and the roll only continues in a later reconciliation. [Issue #13058](https://github.com/strimzi/strimzi-kafka-operator/issues/13058)
 
 ## Proposal
 
-Expose the three inputs of the existing `BackOff` on the Cluster Operator deployment, with the current values as defaults.
+Make the maximum number of attempts configurable through one Cluster Operator environment variable, and keep the current initial delay of 250 ms and multiplier of 2.
 
 ### Configuration
 
-| Environment variable | Default | Meaning |
+| Environment variable | Default | Allowed values |
 | --- | --- | --- |
-| `STRIMZI_KAFKA_ROLLER_BACKOFF_INITIAL_DELAY_MS` | `250` | Milliseconds before the first retry |
-| `STRIMZI_KAFKA_ROLLER_BACKOFF_MULTIPLIER` | `2` | Integer factor applied to each successive wait (`1` gives a fixed interval) |
-| `STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS` | `10` | Total checks per pod in one roll, including the first one |
+| `STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS` | `10` | `1` to `14` |
 
-Each variable is optional and takes its default when absent or empty, like the other Cluster Operator variables.
-Setting only `STRIMZI_KAFKA_ROLLER_BACKOFF_INITIAL_DELAY_MS=1200` gives 613.2 seconds of scheduled waits over ten attempts, with a final wait of 307.2 seconds.
-Checks a minute apart for ten minutes use `60000`, `1` and `11`.
-The settings apply to every Kafka cluster managed by the Cluster Operator and to ordinary, manual and cluster CA key rolls.
+The value is the total number of checks per pod in one roll, including the first one.
+The variable is optional and takes its default when absent or empty, like the other Cluster Operator variables.
+Because each wait doubles, each additional attempt doubles the scheduled waits, and the final wait is half of the total:
+
+| Maximum attempts | Scheduled waits | Final wait |
+| --- | --- | --- |
+| `10` (default) | 2.1 minutes | 64 seconds |
+| `11` | 4.3 minutes | 2.1 minutes |
+| `12` | 8.5 minutes | 4.3 minutes |
+| `13` | 17.1 minutes | 8.5 minutes |
+| `14` | 34.1 minutes | 17.1 minutes |
+
+For the reported cluster, `14` covers the roughly 32 minutes needed, because the elapsed time is never shorter than the scheduled waits.
+Each wait only starts after the previous check finishes, and it can be stretched further while the roller is busy with other pods.
+
+The setting applies to every Kafka cluster managed by the Cluster Operator and to ordinary, manual and cluster CA key rolls.
+The variable name keeps the `BACKOFF_` prefix so that the initial delay and multiplier can be added next to it later, as described in [Rejected alternatives](#rejected-alternatives).
 
 ### Validation
 
-The Cluster Operator validates the settings once, at startup, in `ClusterOperatorConfig.buildFromMap()`, which already parses every other Cluster Operator variable.
+The Cluster Operator parses and validates the variable once, at startup, in `ClusterOperatorConfig.buildFromMap()`, together with every other Cluster Operator variable.
 Environment variables only change when the pod restarts, so nothing is validated again during reconciliation.
+A new parser accepts integers from 1 to 14 and rejects anything else with an `InvalidConfigurationException` that names the variable, the value and the allowed range.
+The upper limit keeps the scheduled waits within one hour, because 15 attempts would schedule 68.3 minutes of waits with a final wait of 34.1 minutes.
 
-Validation has two steps:
-
-1. Each variable is parsed on its own.
-   The delay uses the existing `strictlyPositive(LONG)` parser and the multiplier and attempt count use `strictlyPositive(INTEGER)`.
-   A non-numeric, fractional, zero or negative value fails at this step.
-2. The combination is checked by a new `validateKafkaRollerBackOff()` method, called after `ConfigParameter.define()`.
-   It rejects more than 100 attempts.
-   It then adds up the `MAX_ATTEMPTS - 1` scheduled waits, computing each wait from the previous one, and rejects the settings as soon as the total exceeds 3,600,000 ms (one hour).
-
-One hour is about six times the ten minutes of waits that cover the reported cluster, while still bounding how long one pod can keep a roll, and the reconciliation lock, busy.
-100 attempts is well above the 61 checks that one-minute intervals need to fill that hour.
-Both limits are a starting point, and maintainers may prefer different values.
-
-The check cannot overflow for any input.
-Before each step, both the running total and the current wait are at most one hour, so adding the next wait or multiplying by an `int` multiplier stays far below `Long.MAX_VALUE`.
-The method still uses `Math.addExact()` and `Math.multiplyExact()` to make this explicit.
-
-The error names all three variables, their values and the limit that was exceeded, for example `STRIMZI_KAFKA_ROLLER_BACKOFF_INITIAL_DELAY_MS=60000, STRIMZI_KAFKA_ROLLER_BACKOFF_MULTIPLIER=1 and STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS=62 schedule more than 3600000 ms of waits`.
-
-The two limits replace the 32-attempt limit of the previous revision, which only protected the default multiplier.
-Within them, the arithmetic in today's `BackOff` cannot overflow, so `BackOff` stays unchanged:
-
-* With a multiplier of 2 or more, the `int` power in `BackOff.delay()` is at most the largest wait divided by the initial delay, which is below one hour in milliseconds and far below `Integer.MAX_VALUE`.
-* With a multiplier of 1, the power is always 1.
-* The `long` total returned by `BackOff.totalDelayMs()` is at most one hour.
-
-The attempt limit also bounds the work in `BackOff.totalDelayMs()`, which the roller calls in its give-up log line and whose cost grows with the square of the attempt count.
-Without it, a 1 ms delay with a multiplier of 1 would fit in one hour with 3.6 million attempts. [BackOff arithmetic](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/operator-common/src/main/java/io/strimzi/operator/common/BackOff.java#L109-L147)
+Within this range `BackOff` cannot overflow, so it stays unchanged.
+The largest power it computes is 2^12, the total is at most 2,047,750 ms, and `BackOff.totalDelayMs()` adds at most 14 values. [BackOff arithmetic](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/operator-common/src/main/java/io/strimzi/operator/common/BackOff.java#L109-L147)
+With the initial delay and multiplier fixed, there is no combination of values to check.
 
 `Main.main()` builds the configuration before it starts the health server, leader election or any reconciliation. [Main](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/Main.java#L67-L71)
-A rejected value therefore stops the Cluster Operator at startup with an `InvalidConfigurationException`, and Kubernetes restarts the container with the error in its log.
+A rejected value therefore stops the Cluster Operator at startup, and Kubernetes restarts the container with the error in its log.
 This is what happens today for an invalid value of any other variable, such as `STRIMZI_OPERATION_TIMEOUT_MS=abc`.
 Running Kafka clusters keep running, but they are not reconciled until the value is fixed.
 When the value is changed on an installation that uses the default `RollingUpdate` strategy with one replica, the new pod never becomes ready, so the previous Cluster Operator pod keeps running with its old settings.
@@ -89,45 +83,43 @@ There is no overall reconciliation timeout.
 Watch-triggered and periodic reconciliations of the same `Kafka` resource wait 10 seconds for the lock and are then skipped, which increments `strimzi_reconciliations_locked_total`. [Lock handling](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/AbstractOperator.java#L364-L388)
 Any change to the `Kafka` resource, including a fix for a bad configuration, is only applied by the first reconciliation after the roll ends.
 
-A longer backoff makes this window longer.
-Each pod that keeps being refused can extend the roll by up to the configured total of scheduled waits, on top of the readiness waits of up to `STRIMZI_OPERATION_TIMEOUT_MS` that rolls already include.
-Because the settings are operator-wide, this applies to every Kafka cluster managed by the Cluster Operator and to cluster CA key rolls as well as ordinary and manual rolls.
+A larger maximum makes this window longer.
+Each pod that keeps being refused can extend the roll by up to the scheduled waits in the table above, on top of the readiness waits of up to `STRIMZI_OPERATION_TIMEOUT_MS` that rolls already include.
+Because the final wait is half of the total, a broker that becomes safe to restart just after a check can wait up to the final wait for the next one, up to 17.1 minutes with `14`, while the reconciliation keeps the lock.
+Because the setting is operator-wide, this applies to every Kafka cluster managed by the Cluster Operator and to cluster CA key rolls as well as ordinary and manual rolls.
 Each roll has its own lock and its own roller thread, so a long roll of one cluster does not hold the lock or the roller thread of another.
 
-Lowering the values also has a cost.
-Fewer or shorter waits mean the roller reaches the last-attempt decisions listed in [Current situation](#current-situation) sooner.
-With `STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS=1` the first check is the last one, so a `ForceableProblem` such as an Admin API error goes straight to the force-roll decision and the active controller is never deferred.
+Values below the default also have a cost, because the roller reaches the last-attempt decisions listed in [Current situation](#current-situation) sooner.
+With `1`, the first check is the last one, so a `ForceableProblem` such as an Admin API error goes straight to the force-roll decision and the active controller is never deferred.
 
-The documentation of the variables will include a warning that:
+The documentation of the variable will include a warning that:
 
 * The reconciliation lock is held for the whole roll, so changes to the `Kafka` resource wait until the roll ends.
-* The total should match how long the brokers take to return their replicas to the ISR after a restart, rather than being raised pre-emptively.
+* The value should be the smallest one whose scheduled waits cover a full roll of the cluster, rather than the maximum.
 * Alerts on `strimzi_reconciliations_in_progress_start_time_seconds` from [proposal 145](./145-stuck-reconciliation-alerting.md) need a threshold above the longest expected roll.
-* Values below the defaults weaken the safety behavior described above.
+* Values below the default weaken the safety behavior described above.
 
 The [lock acquisition warnings](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/documentation/modules/configuring/con-failed-lock-warnings.adoc) page says that a repeated `Reconciliation is in progress` message with the same reconciliation number might indicate a lock release error and suggests restarting the Cluster Operator.
-During a long backoff that message is expected every minute, so the page will mention it to avoid unnecessary restarts that abandon the roll.
+During a long roll that message is expected every minute, so the page will mention it to avoid unnecessary restarts that abandon the roll.
 
 ### Implementation
 
-* `ClusterOperatorConfig` gets the three `ConfigParameter`s, the `validateKafkaRollerBackOff()` call in `buildFromMap()` and a `newKafkaRollerBackOff()` method that returns a fresh `new BackOff(initialDelayMs, multiplier, maxAttempts)` on each call.
+* `ClusterOperatorConfig` gets a `ConfigParameter<Integer>` for `STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS` with default `10` and the new range parser, and a `newKafkaRollerBackOff()` method that returns a fresh `new BackOff(250, 2, maxAttempts)` on each call.
 * The `KafkaReconciler` and `CaReconciler` constructors already read `config.getOperationTimeoutMs()`.
   They will also keep `config::newKafkaRollerBackOff` and pass it to `KafkaRoller` instead of `() -> new BackOff(250, 2, 10)`.
 * `KafkaRoller` and `BackOff` are unchanged, and each pod's `RestartContext` still gets its own `BackOff`.
-* The variables and the warning are added to the Cluster Operator configuration reference in `con-configuring-cluster-operator.adoc`, with a Helm `extraEnvs` example, and the lock acquisition warnings page gets the note above.
+* The variable and the warning are added to the Cluster Operator configuration reference in `con-configuring-cluster-operator.adoc`, with a Helm `extraEnvs` example, and the lock acquisition warnings page gets the note above.
 
 ### Testing
 
 * `ClusterOperatorConfigTest` covers:
-  * the defaults when the variables are absent or empty, and the values when they are set
-  * parser rejections of non-numeric, fractional, zero and negative values
-  * both limits at their boundaries: `(60000, 1, 61)` is accepted and `(60000, 1, 62)` rejected, `(1, 2, 22)` is accepted and `(1, 2, 23)` rejected, and `(1, 1, 100)` is accepted and `(1, 1, 101)` rejected
-  * extreme values rejected without overflow, such as `(Long.MAX_VALUE, 1, 3)` and `(1, Integer.MAX_VALUE, 3)`
-  * an error message that names all three variables
+  * the default of `10` when the variable is absent or empty, and the value when it is set
+  * `1` and `14` accepted
+  * `0`, `-1`, `15`, a non-numeric value and a fractional value rejected with a message that names the variable and the allowed range
   * two `BackOff` instances from one configuration advancing independently
-* The `KafkaReconciler` and `CaReconciler` tests build the roller from a configuration with `(1, 2, 3)` and one broker needing a restart.
+* The `KafkaReconciler` and `CaReconciler` tests build the roller from a configuration with a maximum of `3` attempts and one broker needing a restart.
   Two availability refusals followed by success restart it once on the third check, while three refusals fail with `UnforceableProblem` and leave it running.
-* With the same settings, a configuration read that fails on every attempt for an otherwise rollable broker restarts it only on the third check, through the existing last-attempt handling. [Existing roller cases](https://github.com/strimzi/strimzi-kafka-operator/blob/268a06d6604a86db0e35ca72dd76c3dfe150add2/cluster-operator/src/test/java/io/strimzi/operator/cluster/operator/resource/KafkaRollerTest.java#L370-L505)
+* With the same setting, a configuration read that fails on every attempt for an otherwise rollable broker restarts it only on the third check, through the existing last-attempt handling. [Existing roller cases](https://github.com/strimzi/strimzi-kafka-operator/blob/268a06d6604a86db0e35ca72dd76c3dfe150add2/cluster-operator/src/test/java/io/strimzi/operator/cluster/operator/resource/KafkaRollerTest.java#L370-L505)
 
 ## Affected/not affected projects
 
@@ -137,11 +129,18 @@ Other users of `BackOff`, such as the Kafka Connect REST API client, keep their 
 
 ## Compatibility
 
-Without the new variables, the roller keeps its current schedule of ten attempts and 127.75 seconds of scheduled waits.
-Downgrading to an operator without this change is safe even if the variables are still set, because `ClusterOperatorConfig.buildFromMap()` drops unknown variables before parsing them, as it does in 1.3.1.
+Without the new variable, the roller keeps its current schedule of ten attempts and 127.75 seconds of scheduled waits.
+Downgrading to an operator without this change is safe even if the variable is still set, because `ClusterOperatorConfig.buildFromMap()` drops unknown variables before parsing them, as it does in 1.3.1.
 A failed ordinary roll still fails the reconciliation, while a failed manual roll still only logs a warning and lets the reconciliation continue. [Manual rolling updates](./070-dont-fail-reconciliation-in-manual-rolling-update.md)
 
 ## Rejected alternatives
+
+### Configuring the initial delay and multiplier as well
+
+The previous revision also made the initial delay and multiplier configurable.
+That allows finer steps and shorter final waits, for example checks one minute apart.
+Following the community call on 10 December 2026, this proposal keeps to the maximum number of attempts, which covers the reported case and needs no validation across variables.
+The other two can be added next to `STRIMZI_KAFKA_ROLLER_BACKOFF_MAX_ATTEMPTS` later if the long final waits turn out to be a problem.
 
 ### A time budget for broker availability refusals
 
@@ -151,15 +150,15 @@ The report asks for more time for replicas to catch up, which the existing backo
 
 ### A field in the `Kafka` custom resource
 
-A field in the `Kafka` resource would let clusters under one Cluster Operator use different schedules.
-This proposal starts with the deployment settings because the reported case can use them without a CRD change.
+A field in the `Kafka` resource would let clusters under one Cluster Operator use different values.
+This proposal starts with the deployment setting because the reported case can use it without a CRD change.
 
 ### Reusing `STRIMZI_OPERATION_TIMEOUT_MS`
 
-Reusing `STRIMZI_OPERATION_TIMEOUT_MS` would also change readiness timeouts for users who only want to tune the intervals between checks.
+Reusing `STRIMZI_OPERATION_TIMEOUT_MS` would also change readiness timeouts for users who only want the roller to retry for longer.
 
-### Falling back to the defaults for invalid values
+### Falling back to the default for invalid values
 
-Logging a warning and using the defaults would keep the Cluster Operator running.
-However, the next roll would then silently use a different schedule from the configured one, which users would likely only notice during an incident.
+Logging a warning and using the default would keep the Cluster Operator running.
+However, the next roll would then silently use a different number of attempts from the configured one, which users would likely only notice during an incident.
 Failing at startup matches how the Cluster Operator handles every other invalid variable.
