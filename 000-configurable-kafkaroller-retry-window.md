@@ -28,10 +28,10 @@ In the reported cluster with nine brokers, three brokers were rolled at 22:45:01
 Most attempts went in the first seconds: while the first restarted broker caught up for about 14 seconds, each waiting pod used four or five of its ten attempts.
 Each later restart used two or three more, so from 22:57:38 the waiting brokers ran out of attempts, the first of them 9 minutes and 19 seconds after its first deferral.
 The active controller, which had been deferred on every check, was force-rolled at 22:57:39 because its own attempts ran out, and the reconciliation failed.
+The incident is from an older release, but `KafkaRoller` still creates one `BackOff` per pod for the whole roll, so the same happens with today's code. [Per-pod backoff](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/resource/KafkaRoller.java#L337-L339)
 
-That cluster ran Strimzi 0.40.0, where each failed reconciliation also rolled brokers that had already been rolled for the clients CA key replacement, which [strimzi-kafka-operator#10814](https://github.com/strimzi/strimzi-kafka-operator/pull/10814) fixed in 0.45.0.
-With that fix, the next reconciliation starts with fresh attempts and continues with the remaining brokers, so the roll still completes.
-No data or availability is lost, but each reconciliation that runs out of attempts still affects users:
+Each reconciliation that runs out of attempts fails, and only the next one continues with the remaining brokers.
+No data or availability is lost, but users are affected:
 
 * The reconciliation fails, so the `Kafka` resource gets a `NotReady` condition with the error, and alerts on failed reconciliations fire, although the cluster is healthy and the roll is progressing. [Kafka status](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/KafkaAssemblyOperator.java#L221-L231)
 * The steps that follow the rolling update are skipped until a reconciliation completes the roll, such as updating the metadata version after an upgrade, deleting the persistent volume claims of removed nodes, and reconciling Cruise Control, the Entity Operator and the Kafka Exporter. [Kafka steps](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/KafkaReconciler.java#L277-L289) · [Later steps](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/KafkaAssemblyOperator.java#L249-L254)
@@ -58,6 +58,11 @@ Each attempt above 10 adds one more check and 64 seconds to the total backoff de
 
 The total backoff delay is not one continuous wait.
 The retries of a waiting pod are spread across the roll, between the restarts of other nodes, which block the roller thread.
+
+The total backoff delay is also only the time between checks.
+A check can itself wait, up to `STRIMZI_OPERATION_TIMEOUT_MS` for a pod that is not ready, and between 30 seconds and `STRIMZI_OPERATION_TIMEOUT_MS` for each Kafka Admin API call, and the roller thread is blocked meanwhile. [Readiness wait](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/resource/KafkaRoller.java#L404-L416) · [Admin API waits](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/resource/KafkaRoller.java#L782-L798)
+For example, a broker performing log recovery is not ready, so each of its checks first waits up to 5 minutes by default, and 10 attempts can take over 50 minutes.
+So when checks run into timeouts, a higher value makes a roll longer by much more than the total backoff delay, and the documentation will say so.
 
 The cap is fixed and is part of what the variable means, so a value that a user has set keeps its meaning in later releases.
 If a configurable cap is ever needed, it can be added with 64 seconds as its default without changing what existing values do.
@@ -113,14 +118,15 @@ When the value is changed on an installation that uses the default `RollingUpdat
 
 A roll runs inside the reconciliation of its `Kafka` resource, which holds that resource's lock until the roll finishes or fails.
 There is no overall reconciliation timeout.
-Watch-triggered and periodic reconciliations of the same `Kafka` resource wait 10 seconds for the lock and are then skipped, which increments `strimzi_reconciliations_locked_total`. [Lock handling](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/AbstractOperator.java#L364-L388)
+Watch-triggered and periodic reconciliations of the same `Kafka` resource wait 10 seconds for the lock and are then skipped.
+This can be monitored: skipped reconciliations increment `strimzi_reconciliations_locked_total`, and `strimzi_reconciliations_in_progress_start_time_seconds`, added in 1.4.0 by [proposal 145](./145-stuck-reconciliation-alerting.md), gives the start time of the running reconciliation, so a long roll can be alerted on. [Lock handling](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/assembly/AbstractOperator.java#L364-L388)
 Any change to the `Kafka` resource, including a fix for a bad configuration, is only applied by the first reconciliation after the roll ends.
 
 A larger value makes this window longer.
 A pod that keeps being refused can hold the roll, and the lock, for up to its total backoff delay, plus the restarts of other pods in between and the readiness waits of up to `STRIMZI_OPERATION_TIMEOUT_MS` that rolls already include.
 The pods back off at the same time, so their backoff delays do not add up.
 A problem that keeps a pod from being restarted is therefore reported later than today.
-Until then, the roller logs every refused check at `INFO` level with the pod and the reason, and a long reconciliation can be alerted on with the metric from [proposal 145](./145-stuck-reconciliation-alerting.md). [Retry log](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/resource/KafkaRoller.java#L361-L365)
+Until then, the roller logs every refused check at `INFO` level with the pod and the reason, and the reconciliation shows in the in-progress metric above. [Retry log](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/cluster-operator/src/main/java/io/strimzi/operator/cluster/operator/resource/KafkaRoller.java#L361-L365)
 Because the setting is operator-wide, this applies to every Kafka cluster managed by the Cluster Operator and to cluster CA key rolls as well as ordinary and manual rolls.
 Each roll has its own lock and its own roller thread, so a long roll of one cluster does not hold the lock or the roller thread of another.
 
@@ -130,8 +136,9 @@ With `1`, the first check is the last one, so a `ForceableProblem` such as an Ad
 The documentation of the variable will include a warning that:
 
 * The reconciliation lock is held for the whole roll, so changes to the `Kafka` resource wait until the roll ends.
+* The total backoff delay does not include the waits inside each check, which can make a roll much longer when checks run into timeouts.
 * A higher value means that a problem that keeps a pod from being restarted is reported later, so the value should be raised step by step rather than set much higher than needed.
-* Alerts on `strimzi_reconciliations_in_progress_start_time_seconds` from proposal 145 need a threshold above the longest expected roll.
+* Alerts on `strimzi_reconciliations_in_progress_start_time_seconds` need a threshold above the longest expected roll.
 * Values below the default weaken the safety behavior described above.
 
 The [lock acquisition warnings](https://github.com/strimzi/strimzi-kafka-operator/blob/9be2b94b6d8d3c78b7b8764b169a8c37b7ef8022/documentation/modules/configuring/con-failed-lock-warnings.adoc) page says that a repeated `Reconciliation is in progress` message with the same reconciliation number might indicate a lock release error and suggests restarting the Cluster Operator.
@@ -193,7 +200,7 @@ With a longer cap, a broker that has become safe to restart could wait up to 10 
 
 Earlier revisions limited the value to 64 and then to 20 attempts.
 The number of attempts a roll needs grows with the number of nodes a pod waits behind and with their catch-up time, which differ between clusters, so any fixed limit would be arbitrary.
-The cost of a high value is documented, and long rolls can be seen in the log and alerted on with the metric from proposal 145.
+The cost of a high value is documented, and long rolls can be seen in the log and alerted on with `strimzi_reconciliations_in_progress_start_time_seconds`.
 
 ### Configuring the initial delay and multiplier
 
